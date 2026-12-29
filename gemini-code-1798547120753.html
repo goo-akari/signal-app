@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>信号待ち時間アシスタント（自動検知版）</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+    background-color: #000;
+    color: #fff;
+    margin: 0;
+    padding: 15px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    box-sizing: border-box;
+  }
+  h1 { font-size: 1.1rem; margin: 0 0 10px 0; color: #aaa; }
+  .video-wrap {
+    position: relative;
+    width: 100%;
+    max-width: 400px;
+    margin: 0 auto 10px;
+    border: 2px solid #444;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #111;
+  }
+  video { width: 100%; height: auto; display: block; }
+  /* 信号機を監視する上部の枠 */
+  .scan-box {
+    position: absolute;
+    top: 5%; left: 15%; width: 70%; height: 40%;
+    border: 3px dashed #ffeb3b;
+    box-sizing: border-box;
+    pointer-events: none;
+  }
+  .status {
+    background: #1a1a1a;
+    padding: 12px;
+    border-radius: 10px;
+    font-size: 0.95rem;
+    margin-bottom: 10px;
+    line-height: 1.5;
+  }
+  #signal-state {
+    font-size: 1.8rem;
+    font-weight: bold;
+    margin: 8px 0;
+    color: #888;
+  }
+  .btn-start {
+    width: 100%;
+    padding: 20px;
+    font-size: 1.3rem;
+    font-weight: bold;
+    background: #1976d2;
+    color: #fff;
+    border: none;
+    border-radius: 12px;
+    cursor: pointer;
+  }
+  .btn-start:disabled { background: #333; color: #888; }
+  .log {
+    flex-grow: 1;
+    overflow-y: auto;
+    text-align: left;
+    background: #111;
+    padding: 8px;
+    border-radius: 8px;
+    font-size: 0.8rem;
+    color: #bbb;
+    margin-top: 10px;
+  }
+  canvas { display: none; }
+</style>
+</head>
+<body>
+
+  <h1>信号自動学習（ハンズフリー試作）</h1>
+
+  <div class="video-wrap">
+    <video id="video" playsinline muted autoplay></video>
+    <div class="scan-box"></div>
+  </div>
+  <canvas id="canvas"></canvas>
+
+  <div id="signal-state">待機中...</div>
+  <div class="status" id="status">「システム開始」を1回だけ押してください</div>
+
+  <button class="btn-start" id="btn-start" onclick="startSystem()">システム開始（以後操作不要）</button>
+
+  <div class="log" id="log">ここに自動検知の記録が表示されます</div>
+
+<script>
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  let isRunning = false;
+  let currentPos = null;
+  let currentState = 'UNKNOWN'; // 'RED' or 'GREEN' or 'UNKNOWN'
+  let redStartTime = null;
+  let lastColor = null;
+  let colorHoldCount = 0;
+
+  let historyData = JSON.parse(localStorage.getItem('signalAutoData') || '[]');
+
+  // 音声案内
+  function speak(text) {
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const uttr = new SpeechSynthesisUtterance(text);
+      uttr.lang = 'ja-JP';
+      uttr.rate = 1.1;
+      window.speechSynthesis.speak(uttr);
+    }
+  }
+
+  function addLog(text) {
+    const time = new Date().toLocaleTimeString();
+    const log = document.getElementById('log');
+    log.innerHTML = `[${time}] ${text}<br>` + log.innerHTML;
+  }
+
+  // 距離計算（メートル）
+  function calcDistance(lat1, lng1, lat2, lng2) {
+    const R = 6371e3;
+    const φ1 = lat1 * Math.PI/180;
+    const φ2 = lat2 * Math.PI/180;
+    const Δφ = (lat2-lat1) * Math.PI/180;
+    const Δλ = (lng2-lng1) * Math.PI/180;
+    const a = Math.sin(Δφ/2)*Math.sin(Δφ/2) +
+              Math.cos(φ1)*Math.cos(φ2)*Math.sin(Δλ/2)*Math.sin(Δλ/2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  }
+
+  // 出発前に1回だけ押す関数
+  async function startSystem() {
+    document.getElementById('btn-start').disabled = true;
+    document.getElementById('btn-start').innerText = "自動監視中...";
+
+    // iOSの音声再生制限を解除
+    speak("自動監視を開始しました。運転に集中してください。");
+
+    // GPS開始
+    if ("geolocation" in navigator) {
+      navigator.geolocation.watchPosition(
+        (pos) => {
+          currentPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+          document.getElementById('status').innerText =
+            `GPS受信中 / 学習データ: ${historyData.length}件\n(黄色い枠内に赤・青の光を写してください)`;
+        },
+        () => {
+          document.getElementById('status').innerText = "GPSエラー：位置情報を許可してください";
+        },
+        { enableHighAccuracy: true }
+      );
+    }
+
+    // 背面カメラ起動
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment" },
+        audio: false
+      });
+      video.srcObject = stream;
+      isRunning = true;
+      setInterval(analyzeFrame, 400); // 0.4秒ごとに色をチェック
+    } catch (e) {
+      speak("カメラの起動に失敗しました。");
+      document.getElementById('status').innerText = "カメラ許可が必要です";
+    }
+  }
+
+  // カメラ映像の上部（黄色い枠）の赤・青を判定
+  function analyzeFrame() {
+    if (!isRunning || video.readyState !== 4) return;
+    const w = 160;
+    const h = 120;
+    canvas.width = w;
+    canvas.height = h;
+    ctx.drawImage(video, 0, 0, w, h);
+
+    // 枠内（上部エリア）の画素を取得
+    const frame = ctx.getImageData(w * 0.15, h * 0.05, w * 0.7, h * 0.4);
+    const data = frame.data;
+
+    let redPixels = 0;
+    let greenPixels = 0;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+
+      // 明るい赤の判定
+      if (r > 180 && g < 100 && b < 100) redPixels++;
+      // 明るい青・緑（信号の青）の判定
+      if (g > 150 && b > 100 && r < 110) greenPixels++;
+    }
+
+    let detected = 'UNKNOWN';
+    if (redPixels > 25 && redPixels > greenPixels * 1.5) detected = 'RED';
+    else if (greenPixels > 25 && greenPixels > redPixels * 1.5) detected = 'GREEN';
+
+    // 誤検知を防ぐため、2回連続（約0.8秒）同じ色を検知したら確定
+    if (detected !== 'UNKNOWN' && detected === lastColor) {
+      colorHoldCount++;
+      if (colorHoldCount === 2 && detected !== currentState) {
+        onStateChange(detected);
+      }
+    } else {
+      colorHoldCount = 0;
+      lastColor = detected;
+    }
+  }
+
+  // 色が切り替わった瞬間の処理
+  function onStateChange(newState) {
+    currentState = newState;
+    const stateEl = document.getElementById('signal-state');
+
+    if (newState === 'RED') {
+      stateEl.innerText = "● 赤信号";
+      stateEl.style.color = "#ff5252";
+      redStartTime = Date.now();
+
+      // 同じ場所の過去データがあるか確認
+      if (currentPos) {
+        const nearby = historyData.filter(d =>
+          calcDistance(currentPos.lat, currentPos.lng, d.lat, d.lng) <= 30
+        );
+        if (nearby.length > 0) {
+          const avg = Math.round(nearby.reduce((s, d) => s + d.waitSec, 0) / nearby.length);
+          speak(`赤信号です。過去の平均は、約${avg}秒です。`);
+          addLog(`赤検知：過去${nearby.length}件（平均 約${avg}秒）`);
+        } else {
+          speak("赤信号を検知しました。記録します。");
+          addLog("赤検知：新規地点の計測開始");
+        }
+      } else {
+        speak("赤信号を検知しました。");
+        addLog("赤検知（GPS待機中）");
+      }
+
+    } else if (newState === 'GREEN') {
+      stateEl.innerText = "● 青信号";
+      stateEl.style.color = "#69f0ae";
+
+      if (redStartTime) {
+        const waitSec = Math.round((Date.now() - redStartTime) / 1000);
+        redStartTime = null;
+
+        if (waitSec >= 3 && currentPos) {
+          historyData.push({
+            lat: currentPos.lat,
+            lng: currentPos.lng,
+            waitSec: waitSec
+          });
+          localStorage.setItem('signalAutoData', JSON.stringify(historyData));
+          speak(`青です。待ち時間は${waitSec}秒でした。学習しました。`);
+          addLog(`青検知：${waitSec}秒を自動保存`);
+        } else {
+          speak("青です。");
+          addLog(`青検知（${waitSec}秒）`);
+        }
+      } else {
+        speak("青です。");
+        addLog("青検知");
+      }
+    }
+  }
+</script>
+</body>
+</html>
