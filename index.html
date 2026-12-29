@@ -198,8 +198,8 @@
 
       // 明るい赤の判定
       if (r > 180 && g < 100 && b < 100) redPixels++;
-      // 明るい青・緑（信号の青）の判定
-      if (g > 150 && b > 100 && r < 110) greenPixels++;
+    // 明るい青・緑（信号の青）の判定（少し広めの色・明るさに対応）
+      if (g > 110 && g > r * 1.2 && g > b * 0.8) greenPixels++;
     }
 
     let detected = 'UNKNOWN';
