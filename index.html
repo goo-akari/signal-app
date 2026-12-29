@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>信号待ち時間アシスタント（自動検知版）</title>
+<title>信号待ち時間アシスタント v3</title>
 <style>
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
@@ -17,44 +17,44 @@
     height: 100vh;
     box-sizing: border-box;
   }
-  h1 { font-size: 1.1rem; margin: 0 0 10px 0; color: #aaa; }
+  h1 { font-size: 1.0rem; margin: 0 0 8px 0; color: #aaa; }
   .video-wrap {
     position: relative;
     width: 100%;
-    max-width: 400px;
-    margin: 0 auto 10px;
+    max-width: 380px;
+    margin: 0 auto 8px;
     border: 2px solid #444;
     border-radius: 12px;
     overflow: hidden;
     background: #111;
   }
-  video { width: 100%; height: auto; display: block; }
-  /* 信号機を監視する上部の枠 */
+  video { width: 100%; height: auto; display: block; opacity: 0.7; }
   .scan-box {
     position: absolute;
     top: 5%; left: 15%; width: 70%; height: 40%;
-    border: 3px dashed #ffeb3b;
+    border: 2px dashed #ffeb3b;
     box-sizing: border-box;
     pointer-events: none;
   }
   .status {
     background: #1a1a1a;
-    padding: 12px;
+    padding: 10px;
     border-radius: 10px;
-    font-size: 0.95rem;
-    margin-bottom: 10px;
-    line-height: 1.5;
+    font-size: 0.85rem;
+    margin-bottom: 8px;
+    line-height: 1.4;
+    color: #ddd;
   }
   #signal-state {
-    font-size: 1.8rem;
+    font-size: 1.5rem;
     font-weight: bold;
-    margin: 8px 0;
+    margin: 4px 0;
     color: #888;
   }
   .btn-start {
     width: 100%;
-    padding: 20px;
-    font-size: 1.3rem;
+    padding: 16px;
+    font-size: 1.2rem;
     font-weight: bold;
     background: #1976d2;
     color: #fff;
@@ -70,16 +70,16 @@
     background: #111;
     padding: 8px;
     border-radius: 8px;
-    font-size: 0.8rem;
+    font-size: 0.78rem;
     color: #bbb;
-    margin-top: 10px;
+    margin-top: 8px;
   }
   canvas { display: none; }
 </style>
 </head>
 <body>
 
-  <h1>信号自動学習（ハンズフリー試作）</h1>
+  <h1>信号待ち学習 v3（エコドライブ予告付き）</h1>
 
   <div class="video-wrap">
     <video id="video" playsinline muted autoplay></video>
@@ -92,7 +92,7 @@
 
   <button class="btn-start" id="btn-start" onclick="startSystem()">システム開始（以後操作不要）</button>
 
-  <div class="log" id="log">ここに自動検知の記録が表示されます</div>
+  <div class="log" id="log">ここに学習・予告ログが表示されます</div>
 
 <script>
   const video = document.getElementById('video');
@@ -100,15 +100,22 @@
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
   let isRunning = false;
-  let currentPos = null;
-  let currentState = 'UNKNOWN'; // 'RED' or 'GREEN' or 'UNKNOWN'
+  let currentPos = null; // { lat, lng, heading, speed }
+  let isStopped = false;
+  let currentState = 'UNKNOWN';
   let redStartTime = null;
   let lastColor = null;
   let colorHoldCount = 0;
 
-  let historyData = JSON.parse(localStorage.getItem('signalAutoData') || '[]');
+  // 発進後の右左折判定用
+  let pendingRecord = null; // { lat, lng, entryHeading, waitSec }
 
-  // 音声案内
+  // 次の信号（区間）での赤引っかかり判定用
+  let lastGreenDeparture = null; // { lat, lng, heading, time, recorded: false }
+
+  let historyData = JSON.parse(localStorage.getItem('signalV3Data') || '[]');
+  let linkData = JSON.parse(localStorage.getItem('signalV3LinkData') || '[]');
+
   function speak(text) {
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
@@ -125,42 +132,85 @@
     log.innerHTML = `[${time}] ${text}<br>` + log.innerHTML;
   }
 
-  // 距離計算（メートル）
+  // 2点間の距離（m）
   function calcDistance(lat1, lng1, lat2, lng2) {
     const R = 6371e3;
-    const φ1 = lat1 * Math.PI/180;
-    const φ2 = lat2 * Math.PI/180;
-    const Δφ = (lat2-lat1) * Math.PI/180;
-    const Δλ = (lng2-lng1) * Math.PI/180;
-    const a = Math.sin(Δφ/2)*Math.sin(Δφ/2) +
-              Math.cos(φ1)*Math.cos(φ2)*Math.sin(Δλ/2)*Math.sin(Δλ/2);
+    const φ1 = lat1 * Math.PI/180, φ2 = lat2 * Math.PI/180;
+    const Δφ = (lat2-lat1) * Math.PI/180, Δλ = (lng2-lng1) * Math.PI/180;
+    const a = Math.sin(Δφ/2)**2 + Math.cos(φ1)*Math.cos(φ2)*Math.sin(Δλ/2)**2;
     return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
   }
 
-  // 出発前に1回だけ押す関数
+  // 2つの方位角の差（-180〜+180度、右がプラス）
+  function angleDiff(from, to) {
+    return (to - from + 540) % 360 - 180;
+  }
+
+  // 時間帯区分
+  function getTimeSlot() {
+    const h = new Date().getHours();
+    if (h >= 6 && h < 10) return '朝';
+    if (h >= 10 && h < 16) return '昼';
+    if (h >= 16 && h < 20) return '夕';
+    return '夜';
+  }
+
   async function startSystem() {
     document.getElementById('btn-start').disabled = true;
-    document.getElementById('btn-start').innerText = "自動監視中...";
+    document.getElementById('btn-start').innerText = "自動監視中（エコ支援ON）";
+    speak("バージョン3を起動しました。運転に集中してください。");
 
-    // iOSの音声再生制限を解除
-    speak("自動監視を開始しました。運転に集中してください。");
-
-    // GPS開始
     if ("geolocation" in navigator) {
       navigator.geolocation.watchPosition(
         (pos) => {
-          currentPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+          const speed = pos.coords.speed !== null ? pos.coords.speed : 0; // m/s
+          const heading = pos.coords.heading !== null && !isNaN(pos.coords.heading) ? pos.coords.heading : (currentPos ? currentPos.heading : 0);
+
+          currentPos = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            heading: heading,
+            speed: speed
+          };
+
+          // 停車判定（時速約5km/h未満を停車とみなす）
+          isStopped = speed < 1.4;
+
+          // 発進後の直進・右折・左折の事後判定
+          if (pendingRecord && currentPos) {
+            const moved = calcDistance(pendingRecord.lat, pendingRecord.lng, currentPos.lat, currentPos.lng);
+            if (moved >= 30 && speed > 2.0) {
+              const turnAngle = angleDiff(pendingRecord.entryHeading, currentPos.heading);
+              let maneuver = '直進';
+              if (turnAngle >= 40 && turnAngle <= 150) maneuver = '右折';
+              else if (turnAngle <= -40 && turnAngle >= -150) maneuver = '左折';
+
+              saveRecord(pendingRecord.lat, pendingRecord.lng, pendingRecord.entryHeading, pendingRecord.waitSec, maneuver);
+              pendingRecord = null;
+            }
+          }
+
+          // 前の信号を青で出てから1km以上または2分以上経過して止まらなかったら「通過成功（引っかからず）」として記録
+          if (lastGreenDeparture && !lastGreenDeparture.recorded) {
+            const elapsedSec = (Date.now() - lastGreenDeparture.time) / 1000;
+            const dist = calcDistance(lastGreenDeparture.lat, lastGreenDeparture.lng, currentPos.lat, currentPos.lng);
+            if (elapsedSec > 120 || dist > 1000) {
+              saveLinkRecord(lastGreenDeparture.lat, lastGreenDeparture.lng, lastGreenDeparture.heading, false);
+              lastGreenDeparture.recorded = true;
+            }
+          }
+
+          const stateText = isStopped ? "停車中（カメラ監視ON）" : "走行中（省電力待機）";
           document.getElementById('status').innerText =
-            `GPS受信中 / 学習データ: ${historyData.length}件\n(黄色い枠内に赤・青の光を写してください)`;
+            `${stateText}\n方位: ${Math.round(heading)}° / 信号学習: ${historyData.length}件 / 区間学習: ${linkData.length}件`;
         },
         () => {
           document.getElementById('status').innerText = "GPSエラー：位置情報を許可してください";
         },
-        { enableHighAccuracy: true }
+        { enableHighAccuracy: true, maximumAge: 1000 }
       );
     }
 
-    // 背面カメラ起動
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: "environment" },
@@ -168,37 +218,28 @@
       });
       video.srcObject = stream;
       isRunning = true;
-      setInterval(analyzeFrame, 400); // 0.4秒ごとに色をチェック
+      setInterval(analyzeFrame, 400);
     } catch (e) {
       speak("カメラの起動に失敗しました。");
       document.getElementById('status').innerText = "カメラ許可が必要です";
     }
   }
 
-  // カメラ映像の上部（黄色い枠）の赤・青を判定
   function analyzeFrame() {
     if (!isRunning || video.readyState !== 4) return;
-    const w = 160;
-    const h = 120;
-    canvas.width = w;
-    canvas.height = h;
+    if (currentPos && !isStopped && currentState !== 'RED') return;
+
+    const w = 160, h = 120;
+    canvas.width = w; canvas.height = h;
     ctx.drawImage(video, 0, 0, w, h);
 
-    // 枠内（上部エリア）の画素を取得
     const frame = ctx.getImageData(w * 0.15, h * 0.05, w * 0.7, h * 0.4);
     const data = frame.data;
 
-    let redPixels = 0;
-    let greenPixels = 0;
-
+    let redPixels = 0, greenPixels = 0;
     for (let i = 0; i < data.length; i += 4) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-
-      // 明るい赤の判定
+      const r = data[i], g = data[i + 1], b = data[i + 2];
       if (r > 180 && g < 100 && b < 100) redPixels++;
-    // 明るい青・緑（信号の青）の判定（少し広めの色・明るさに対応）
       if (g > 110 && g > r * 1.2 && g > b * 0.8) greenPixels++;
     }
 
@@ -206,7 +247,6 @@
     if (redPixels > 25 && redPixels > greenPixels * 1.5) detected = 'RED';
     else if (greenPixels > 25 && greenPixels > redPixels * 1.5) detected = 'GREEN';
 
-    // 誤検知を防ぐため、2回連続（約0.8秒）同じ色を検知したら確定
     if (detected !== 'UNKNOWN' && detected === lastColor) {
       colorHoldCount++;
       if (colorHoldCount === 2 && detected !== currentState) {
@@ -218,7 +258,6 @@
     }
   }
 
-  // 色が切り替わった瞬間の処理
   function onStateChange(newState) {
     currentState = newState;
     const stateEl = document.getElementById('signal-state');
@@ -228,50 +267,125 @@
       stateEl.style.color = "#ff5252";
       redStartTime = Date.now();
 
-      // 同じ場所の過去データがあるか確認
-      if (currentPos) {
-        const nearby = historyData.filter(d =>
-          calcDistance(currentPos.lat, currentPos.lng, d.lat, d.lng) <= 30
-        );
-        if (nearby.length > 0) {
-          const avg = Math.round(nearby.reduce((s, d) => s + d.waitSec, 0) / nearby.length);
-          speak(`赤信号です。過去の平均は、約${avg}秒です。`);
-          addLog(`赤検知：過去${nearby.length}件（平均 約${avg}秒）`);
-        } else {
-          speak("赤信号を検知しました。記録します。");
-          addLog("赤検知：新規地点の計測開始");
+      // もし前の信号を青で出て2分以内にこの赤信号に捕まったら「引っかかりあり」として区間記録
+      if (lastGreenDeparture && !lastGreenDeparture.recorded && currentPos) {
+        const elapsedSec = (Date.now() - lastGreenDeparture.time) / 1000;
+        const dist = calcDistance(lastGreenDeparture.lat, lastGreenDeparture.lng, currentPos.lat, currentPos.lng);
+        if (elapsedSec <= 120 && dist >= 40 && dist <= 1000) {
+          saveLinkRecord(lastGreenDeparture.lat, lastGreenDeparture.lng, lastGreenDeparture.heading, true);
+          lastGreenDeparture.recorded = true;
         }
-      } else {
-        speak("赤信号を検知しました。");
-        addLog("赤検知（GPS待機中）");
       }
 
+      if (currentPos) {
+        const nearby = historyData.filter(d =>
+          calcDistance(currentPos.lat, currentPos.lng, d.lat, d.lng) <= 30 &&
+          Math.abs(angleDiff(d.heading, currentPos.heading)) <= 45
+        );
+
+        if (nearby.length > 0) {
+          const straights = nearby.filter(d => d.maneuver === '直進');
+          const rights = nearby.filter(d => d.maneuver === '右折');
+          const lefts = nearby.filter(d => d.maneuver === '左折');
+
+          let msg = "赤信号です。";
+          if (straights.length > 0) {
+            const avg = Math.round(straights.reduce((s, d) => s + d.waitSec, 0) / straights.length);
+            msg += `直進の平均は約${avg}秒。`;
+          }
+          if (rights.length > 0) {
+            const avg = Math.round(rights.reduce((s, d) => s + d.waitSec, 0) / rights.length);
+            msg += `右折は約${avg}秒。`;
+          }
+          if (straights.length === 0 && rights.length === 0 && lefts.length > 0) {
+            const avg = Math.round(lefts.reduce((s, d) => s + d.waitSec, 0) / lefts.length);
+            msg += `左折は約${avg}秒。`;
+          }
+          speak(msg);
+          addLog(`予測案内: ${msg}`);
+        } else {
+          speak("赤信号です。記録を開始します。");
+          addLog("新規交差点（または別方向）の計測開始");
+        }
+      }
     } else if (newState === 'GREEN') {
       stateEl.innerText = "● 青信号";
       stateEl.style.color = "#69f0ae";
+
+      // 次の信号の「赤引っかかり率」をチェック
+      let ecoWarning = "";
+      if (currentPos) {
+        const nearbyLinks = linkData.filter(d =>
+          calcDistance(currentPos.lat, currentPos.lng, d.lat, d.lng) <= 35 &&
+          Math.abs(angleDiff(d.heading, currentPos.heading)) <= 45
+        );
+        if (nearbyLinks.length >= 2) {
+          const caughtCount = nearbyLinks.filter(d => d.caughtRed).length;
+          const rate = caughtCount / nearbyLinks.length;
+          if (rate >= 0.6) {
+            ecoWarning = "次の信号は赤になりやすい区間です。ゆっくり進みましょう。";
+            addLog(`【エコ予告】次信号の赤率 ${Math.round(rate * 100)}%（${caughtCount}/${nearbyLinks.length}回）`);
+          }
+        }
+
+        // 発進時刻と場所を記録して、次の赤に引っかかるか監視開始
+        lastGreenDeparture = {
+          lat: currentPos.lat,
+          lng: currentPos.lng,
+          heading: currentPos.heading,
+          time: Date.now(),
+          recorded: false
+        };
+      }
 
       if (redStartTime) {
         const waitSec = Math.round((Date.now() - redStartTime) / 1000);
         redStartTime = null;
 
         if (waitSec >= 3 && currentPos) {
-          historyData.push({
+          pendingRecord = {
             lat: currentPos.lat,
             lng: currentPos.lng,
+            entryHeading: currentPos.heading,
             waitSec: waitSec
-          });
-          localStorage.setItem('signalAutoData', JSON.stringify(historyData));
-          speak(`青です。待ち時間は${waitSec}秒でした。学習しました。`);
-          addLog(`青検知：${waitSec}秒を自動保存`);
+          };
+          const msg = `青です。待ち時間は${waitSec}秒でした。` + ecoWarning;
+          speak(msg);
+          addLog(`青検知（${waitSec}秒）→ 進行方向を確認中...`);
         } else {
-          speak("青です。");
-          addLog(`青検知（${waitSec}秒）`);
+          speak("青です。" + ecoWarning);
         }
       } else {
-        speak("青です。");
-        addLog("青検知");
+        speak("青です。" + ecoWarning);
       }
     }
+  }
+
+  function saveRecord(lat, lng, heading, waitSec, maneuver) {
+    historyData.push({
+      lat: lat,
+      lng: lng,
+      heading: Math.round(heading),
+      waitSec: waitSec,
+      maneuver: maneuver,
+      slot: getTimeSlot()
+    });
+    if (historyData.length > 3000) historyData.shift();
+    localStorage.setItem('signalV3Data', JSON.stringify(historyData));
+    addLog(`【仕分け保存】${maneuver} / ${waitSec}秒 / ${getTimeSlot()}`);
+  }
+
+  function saveLinkRecord(lat, lng, heading, caughtRed) {
+    linkData.push({
+      lat: lat,
+      lng: lng,
+      heading: Math.round(heading),
+      caughtRed: caughtRed,
+      slot: getTimeSlot()
+    });
+    if (linkData.length > 3000) linkData.shift();
+    localStorage.setItem('signalV3LinkData', JSON.stringify(linkData));
+    addLog(`【区間記録】${caughtRed ? "次信号で赤停止" : "次信号を通過"}`);
   }
 </script>
 </body>
